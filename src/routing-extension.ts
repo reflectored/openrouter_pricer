@@ -4,8 +4,11 @@
  * Loaded by `orp` through:
  *   ori pi --model <id> -- -e /path/to/routing-extension.ts
  *
- * The wrapper sets OPENROUTER_PROVIDER_ORDER (comma-separated slugs) and
- * OPENROUTER_ALLOW_FALLBACKS=0|1 for the child process only.
+ * The wrapper sets OPENROUTER_PROVIDER_ORDER (comma-separated slugs),
+ * OPENROUTER_ALLOW_FALLBACKS=0|1, and OPENROUTER_SUPPORTS_STRICT_TOOLS=0|1 for
+ * the child process only. When the pinned endpoint does not advertise
+ * `strict_tool_schemas`, the strict flag is stripped from tool definitions so
+ * OpenRouter does not filter the endpoint out and silently fall back.
  *
  * This module also drops the OpenRouter key from the environment. `ori pi`
  * re-exports the stored credential as OPENROUTER_API_KEY for the launched
@@ -51,8 +54,25 @@ export default function routingExtension(pi: any) {
           ? payload.provider
           : {};
 
+      const supportsStrictTools =
+        process.env.OPENROUTER_SUPPORTS_STRICT_TOOLS === "1";
+      let tools = payload.tools;
+      if (!supportsStrictTools && Array.isArray(payload.tools)) {
+        tools = payload.tools.map((tool: any) => {
+          if (!tool || typeof tool !== "object") return tool;
+          const next = { ...tool };
+          delete next.strict;
+          if (next.function && typeof next.function === "object") {
+            next.function = { ...next.function };
+            delete next.function.strict;
+          }
+          return next;
+        });
+      }
+
       return {
         ...payload,
+        ...(Array.isArray(tools) ? { tools } : {}),
         provider: {
           ...existing,
           order,

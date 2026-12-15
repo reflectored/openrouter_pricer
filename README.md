@@ -353,6 +353,8 @@ comparison; sending a hash produces `401`.
 
 - `OPENROUTER_PROVIDER_ORDER` — comma-separated full endpoint slugs
 - `OPENROUTER_ALLOW_FALLBACKS` — `0` or `1`
+- `OPENROUTER_SUPPORTS_STRICT_TOOLS` — `0` or `1` (whether the pinned
+  endpoint advertises `strict_tool_schemas`)
 
 It merges this into the request payload:
 
@@ -364,6 +366,11 @@ It merges this into the request payload:
   }
 }
 ```
+
+If the pinned endpoint does not support strict tool schemas, the extension
+strips `strict` from each tool definition before sending. Without this,
+OpenRouter filters out the pinned endpoint and with fallbacks enabled routes
+the request to a different, potentially more expensive endpoint.
 
 It only acts when the active Pi provider is `openrouter` or unspecified.
 

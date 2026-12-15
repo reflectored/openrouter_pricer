@@ -87,6 +87,7 @@ interface ProviderRow {
   provider: string;
   tag: string;
   quantization: string;
+  supportsStrictTools: boolean;
   inputPerM: number;
   outputPerM: number;
   cachedPerM: number;
@@ -374,6 +375,9 @@ function rankRows(
         provider: endpoint.provider_name ?? endpoint.name,
         tag: endpoint.tag ?? "",
         quantization: endpoint.quantization ?? "",
+        supportsStrictTools: (endpoint.supported_parameters ?? []).includes(
+          "strict_tool_schemas"
+        ),
         inputPerM,
         outputPerM,
         cachedPerM,
@@ -681,7 +685,6 @@ async function pickProvider(
     options: top.map((row) => ({
       value: row.slug,
       label: `${row.slug}  ${formatPrice(row.totalPerM)}/M  ${formatTps(row.tps)} tps`,
-      hint: row.tag || undefined,
     })),
   });
 
@@ -874,6 +877,7 @@ async function launch(
     env: oriEnv({
       OPENROUTER_PROVIDER_ORDER: provider.slug,
       OPENROUTER_ALLOW_FALLBACKS: opts.allowFallbacks ? "1" : "0",
+      OPENROUTER_SUPPORTS_STRICT_TOOLS: provider.supportsStrictTools ? "1" : "0",
     }),
   });
 
