@@ -73,6 +73,7 @@ interface RawEndpoint {
   provider_name?: string;
   tag?: string;
   status?: number;
+  quantization?: string | null;
   pricing?: EndpointPricing;
   throughput_last_30m?: Percentiles | null;
   latency_last_30m?: Percentiles | null;
@@ -85,6 +86,7 @@ interface ProviderRow {
   baseSlug: string;
   provider: string;
   tag: string;
+  quantization: string;
   inputPerM: number;
   outputPerM: number;
   cachedPerM: number;
@@ -278,6 +280,15 @@ function p50(value: Percentiles | null | undefined): number {
   return Number.isFinite(value?.p50) ? (value?.p50 as number) : 0;
 }
 
+// Higher precision wins ties: fp16/bf16 > fp8 > fp4, etc. Endpoints with no
+// precision mentioned (or "unknown") rank below every explicit precision.
+function precisionRank(quantization: string): number {
+  const value = quantization.trim().toLowerCase();
+  if (!value || value === "unknown" || value === "none") return 0;
+  const match = value.match(/(?:fp|bf|int)(\d+)/);
+  return match ? Number(match[1]) : 0;
+}
+
 function envRatio(name: string, fallback: number, max?: number): number {
   const raw = Number(process.env[name]);
   if (!Number.isFinite(raw) || raw < 0) return fallback;
@@ -362,6 +373,7 @@ function rankRows(
         baseSlug: slug.split("/")[0] ?? slug,
         provider: endpoint.provider_name ?? endpoint.name,
         tag: endpoint.tag ?? "",
+        quantization: endpoint.quantization ?? "",
         inputPerM,
         outputPerM,
         cachedPerM,
@@ -384,10 +396,22 @@ function rankRows(
 
   const pool = enriched.filter((row) => row.slug.length > 0);
 
+  const latencyRank = (row: ProviderRow): number =>
+    row.latency > 0 ? row.latency : Number.POSITIVE_INFINITY;
+  const tieBreak = (a: ProviderRow, b: ProviderRow): number =>
+    precisionRank(b.quantization) - precisionRank(a.quantization) ||
+    b.tps - a.tps ||
+    b.uptime - a.uptime ||
+    latencyRank(a) - latencyRank(b);
+
   const comparator = (a: ProviderRow, b: ProviderRow): number => {
-    if (mode === "tps") return b.tps - a.tps || a.totalPerM - b.totalPerM;
-    if (mode === "value") return b.score - a.score || b.tps - a.tps;
-    return a.totalPerM - b.totalPerM || b.tps - a.tps;
+    if (mode === "tps") {
+      return b.tps - a.tps || a.totalPerM - b.totalPerM || tieBreak(a, b);
+    }
+    if (mode === "value") {
+      return b.score - a.score || b.tps - a.tps || a.totalPerM - b.totalPerM || tieBreak(a, b);
+    }
+    return a.totalPerM - b.totalPerM || tieBreak(a, b);
   };
 
   // Keep the best row per exact endpoint slug. Distinct variants of the same

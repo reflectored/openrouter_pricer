@@ -238,7 +238,9 @@ orp -m deepseek/deepseek-chat -- --continue
   to 0.01454 output tokens per prompt token. If effective prices are missing,
   fallback is `prompt×(1−h) + cacheRead×h + completion×r` with `h` defaulting
   to 0.9487. Override with `ORP_CACHE_HIT_RATE` and `ORP_OUTPUT_RATIO`;
-  missing `input_cache_read` is billed at the full prompt rate.)
+  missing `input_cache_read` is billed at the full prompt rate.) Ties break by
+  precision (`fp8` > `fp4`; unknown/missing precision lowest), then tps,
+  uptime, and latency (lower is better).
 - `--no-fallback` — set `allow_fallbacks: false`
 - `--reasoning-effort <level>` — forwarded to `ori pi`
 
