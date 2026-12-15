@@ -28,6 +28,11 @@ import {
 import { ensurePiCredential } from "./pi-auth.ts";
 
 const DEFAULT_BASE_URL = "https://openrouter.ai/api/v1";
+// Landed-cost model calibrated from observed agent usage: ~94.9% of prompt
+// tokens hit the provider cache and completion is ~1.45% of prompt tokens.
+// Override with ORP_CACHE_HIT_RATE (0..1) and ORP_OUTPUT_RATIO (>= 0).
+const DEFAULT_CACHE_HIT_RATE = 0.9487;
+const DEFAULT_OUTPUT_RATIO = 0.01454;
 const ROUTING_EXTENSION = fileURLToPath(
   new URL("./routing-extension.ts", import.meta.url)
 );
@@ -53,6 +58,7 @@ interface CliOptions {
 interface EndpointPricing {
   prompt?: string;
   completion?: string;
+  input_cache_read?: string;
 }
 
 interface Percentiles {
@@ -76,10 +82,12 @@ interface RawEndpoint {
 
 interface ProviderRow {
   slug: string;
+  baseSlug: string;
   provider: string;
   tag: string;
   inputPerM: number;
   outputPerM: number;
+  cachedPerM: number;
   totalPerM: number;
   tps: number;
   latency: number;
@@ -104,7 +112,11 @@ Provider selection:
   --no-keyring               Do not read/prompt the OS keyring
   --no-ori-login             Do not run 'ori login --with-key' before launching
   --provider <slug>          Preselect provider, e.g. deepinfra (skips the picker)
-  --sort price|tps|value     Ranking for the top 5 table (default: price)
+  --sort price|tps|value     Ranking for the top 5 table (default: price;
+                             price uses OpenRouter effective in/out rates when
+                             available, else landed cost from observed hit and
+                             output ratios; override ratio with
+                             ORP_CACHE_HIT_RATE and ORP_OUTPUT_RATIO)
   --no-fallback              Pass allow_fallbacks: false
   --reasoning-effort <lvl>   Forwarded to ori pi
 
@@ -239,9 +251,21 @@ function normalizeProvider(value: string): string {
     .replace(/^-+|-+$/g, "");
 }
 
-function providerSlug(endpoint: RawEndpoint): string {
-  const fromTag = endpoint.tag?.split("/")[0]?.trim();
-  if (fromTag) return normalizeProvider(fromTag);
+// Endpoint slugs keep their `/` segments (provider/variant/region/tier), e.g.
+// `relace/fp4` or `deepinfra/fp4/flex`. Routing with only the base provider
+// slug lets OpenRouter pick any of that provider's endpoints, including
+// pricier variants, so preserve the full slug.
+function normalizeEndpointSlug(value: string): string {
+  return value
+    .split("/")
+    .map((segment) => normalizeProvider(segment))
+    .filter(Boolean)
+    .join("/");
+}
+
+function endpointSlug(endpoint: RawEndpoint): string {
+  const fromTag = endpoint.tag?.trim();
+  if (fromTag) return normalizeEndpointSlug(fromTag);
   return normalizeProvider(endpoint.provider_name ?? endpoint.name);
 }
 
@@ -254,10 +278,44 @@ function p50(value: Percentiles | null | undefined): number {
   return Number.isFinite(value?.p50) ? (value?.p50 as number) : 0;
 }
 
+function envRatio(name: string, fallback: number, max?: number): number {
+  const raw = Number(process.env[name]);
+  if (!Number.isFinite(raw) || raw < 0) return fallback;
+  if (max !== undefined && raw > max) return fallback;
+  return raw;
+}
+
+function cacheHitRate(): number {
+  return envRatio("ORP_CACHE_HIT_RATE", DEFAULT_CACHE_HIT_RATE, 1);
+}
+
+function outputInputRatio(): number {
+  return envRatio("ORP_OUTPUT_RATIO", DEFAULT_OUTPUT_RATIO);
+}
+
+// Expected $ per million prompt tokens: uncached input at prompt rate, cached
+// input at cache-read rate (full input rate when the provider omits cache
+// pricing), plus output tokens at the completion rate scaled by the observed
+// output/input token ratio.
+function landedCostPerM(
+  inputPerM: number,
+  outputPerM: number,
+  cachedPerM: number
+): number {
+  const hitRate = cacheHitRate();
+  const cacheRate =
+    Number.isFinite(cachedPerM) && cachedPerM >= 0 ? cachedPerM : inputPerM;
+  return (
+    inputPerM * (1 - hitRate) +
+    cacheRate * hitRate +
+    outputPerM * outputInputRatio()
+  );
+}
+
 function formatPrice(value: number): string {
-  if (!Number.isFinite(value)) return "?";
+  if (!Number.isFinite(value)) return "—";
   if (value === 0) return "free";
-  if (value < 0.01) return `$${value.toFixed(4)}`;
+  if (value < 0.1) return `$${value.toFixed(4)}`;
   if (value < 1) return `$${value.toFixed(3)}`;
   return `$${value.toFixed(2)}`;
 }
@@ -274,19 +332,39 @@ function formatUptime(value: number): string {
   return Number.isFinite(value) && value > 0 ? `${value.toFixed(1)}%` : "—";
 }
 
-function rankRows(endpoints: RawEndpoint[], mode: SortMode): ProviderRow[] {
+interface EffectivePricing {
+  effectiveInputPrice: number;
+  effectiveOutputPrice: number;
+}
+
+function rankRows(
+  endpoints: RawEndpoint[],
+  mode: SortMode,
+  effective = new Map<string, EffectivePricing>()
+): ProviderRow[] {
   const enriched: ProviderRow[] = endpoints
     .map((endpoint) => {
       const inputPerM = perMillion(endpoint.pricing?.prompt);
       const outputPerM = perMillion(endpoint.pricing?.completion);
-      const totalPerM = inputPerM + outputPerM;
+      // Not every provider reports cached-input pricing.
+      const cachedPerM = perMillion(endpoint.pricing?.input_cache_read);
+      const slug = endpointSlug(endpoint);
+      // Prefer OpenRouter's live effective rates (which already fold in each
+      // provider's observed cache-hit rate and effective output price).
+      const live = effective.get(slug);
+      const totalPerM = live
+        ? live.effectiveInputPrice +
+          live.effectiveOutputPrice * outputInputRatio()
+        : landedCostPerM(inputPerM, outputPerM, cachedPerM);
       const tps = p50(endpoint.throughput_last_30m);
       return {
-        slug: providerSlug(endpoint),
+        slug,
+        baseSlug: slug.split("/")[0] ?? slug,
         provider: endpoint.provider_name ?? endpoint.name,
         tag: endpoint.tag ?? "",
         inputPerM,
         outputPerM,
+        cachedPerM,
         totalPerM,
         tps,
         // The endpoints API reports latency percentiles in milliseconds.
@@ -312,8 +390,8 @@ function rankRows(endpoints: RawEndpoint[], mode: SortMode): ProviderRow[] {
     return a.totalPerM - b.totalPerM || b.tps - a.tps;
   };
 
-  // A provider order entry is a provider slug, not an endpoint. Keep the best
-  // endpoint per provider for the same slug.
+  // Keep the best row per exact endpoint slug. Distinct variants of the same
+  // provider (e.g. relace/fp4 vs relace/prime) are separate routable targets.
   const seen = new Set<string>();
   return pool.sort(comparator).filter((row) => {
     if (seen.has(row.slug)) return false;
@@ -326,8 +404,7 @@ function printTable(model: string, rows: ProviderRow[], mode: SortMode): void {
   const top = rows.slice(0, 5);
   const header = [
     "Provider".padEnd(22),
-    "Input $/M".padStart(11),
-    "Output $/M".padStart(11),
+    "Total $/M".padStart(11),
     "tps".padStart(8),
     "latency".padStart(9),
     "uptime".padStart(8),
@@ -341,8 +418,7 @@ function printTable(model: string, rows: ProviderRow[], mode: SortMode): void {
     console.log(
       [
         row.slug.padEnd(22),
-        formatPrice(row.inputPerM).padStart(11),
-        formatPrice(row.outputPerM).padStart(11),
+        formatPrice(row.totalPerM).padStart(11),
         formatTps(row.tps).padStart(8),
         formatLatency(row.latency).padStart(9),
         formatUptime(row.uptime).padStart(8),
@@ -437,6 +513,102 @@ async function handleKeyCommand(argv: string[]): Promise<boolean> {
   return true;
 }
 
+function effectivePageUrl(model: string): string {
+  const site = apiBaseUrl().replace(/\/api\/v1$/i, "");
+  const path = model
+    .split("/")
+    .map((segment) => encodeURIComponent(segment))
+    .join("/");
+  return `${site}/${path}/providers`;
+}
+
+// OpenRouter's model page embeds traffic-weighted effective prices per endpoint
+// (effectiveInputPrice reflects each provider's observed cache-hit rate). They
+// are not part of the public endpoints API, so scrape the page and fall back to
+// the local landed-cost model if anything is missing.
+async function fetchEffectivePricing(
+  model: string
+): Promise<Map<string, EffectivePricing>> {
+  const result = new Map<string, EffectivePricing>();
+  try {
+    const response = await fetch(effectivePageUrl(model), {
+      headers: { Accept: "text/html" },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) return result;
+    const html = (await response.text())
+      .replaceAll('\\"', '"')
+      .replaceAll("\\\\", "\\");
+
+    const anchor = html.indexOf('"weightedInputPrice"');
+    if (anchor === -1) return result;
+    const start = html.lastIndexOf("{", anchor);
+    if (start === -1) return result;
+
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let i = start; i < html.length; i += 1) {
+      const ch = html[i];
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+        continue;
+      }
+      if (ch === '"') inString = true;
+      else if (ch === "{") depth += 1;
+      else if (ch === "}") {
+        depth -= 1;
+        if (depth === 0) {
+          end = i + 1;
+          break;
+        }
+      }
+    }
+    if (end === -1) return result;
+
+    const state = JSON.parse(html.slice(start, end)) as {
+      providerSummaries?: Array<{
+        endpointId?: string;
+        effectiveInputPrice?: number;
+        effectiveOutputPrice?: number;
+      }>;
+    };
+    const byId = new Map<string, EffectivePricing>();
+    for (const summary of state.providerSummaries ?? []) {
+      const inputPrice = Number(summary.effectiveInputPrice);
+      const outputPrice = Number(summary.effectiveOutputPrice);
+      if (
+        summary.endpointId &&
+        Number.isFinite(inputPrice) &&
+        Number.isFinite(outputPrice)
+      ) {
+        byId.set(summary.endpointId, {
+          effectiveInputPrice: inputPrice,
+          effectiveOutputPrice: outputPrice,
+        });
+      }
+    }
+
+    const slugPattern = /"provider_slug":"([^"]+)"/g;
+    for (const match of html.matchAll(slugPattern)) {
+      const slug = match[1];
+      const at = match.index ?? 0;
+      const before = html.slice(Math.max(0, at - 6000), at);
+      const idMatches = [...before.matchAll(/"id":"([0-9a-f-]{36})"/g)];
+      if (!idMatches.length) continue;
+      const id = idMatches[idMatches.length - 1]![1]!;
+      const live = byId.get(id);
+      if (live) result.set(normalizeEndpointSlug(slug), live);
+    }
+  } catch {
+    // Fall back to the local landed-cost model.
+  }
+  return result;
+}
+
 async function fetchEndpoints(
   model: string,
   key: string | undefined
@@ -484,7 +656,7 @@ async function pickProvider(
     message: `Provider for ${model}`,
     options: top.map((row) => ({
       value: row.slug,
-      label: `${row.slug}  ${formatPrice(row.inputPerM)} in / ${formatPrice(row.outputPerM)} out  ${formatTps(row.tps)} tps`,
+      label: `${row.slug}  ${formatPrice(row.totalPerM)}/M  ${formatTps(row.tps)} tps`,
       hint: row.tag || undefined,
     })),
   });
@@ -498,13 +670,17 @@ async function pickProvider(
 }
 
 function findProvider(rows: ProviderRow[], wanted: string): ProviderRow | undefined {
-  const slug = normalizeProvider(wanted);
-  return rows.find(
+  const slug = normalizeEndpointSlug(wanted);
+  const exact = rows.find((row) => row.slug === slug);
+  if (exact) return exact;
+
+  const byBase = rows.filter(
     (row) =>
-      row.slug === slug ||
-      normalizeProvider(row.provider) === slug ||
+      row.baseSlug === slug ||
+      normalizeProvider(row.provider) === normalizeProvider(wanted) ||
       row.provider.toLowerCase() === wanted.toLowerCase()
   );
+  return byBase.length === 1 ? byBase[0] : undefined;
 }
 
 const KEY_ENV_VARS = [
@@ -741,8 +917,11 @@ async function main(): Promise<void> {
 
   const spin = spinner();
   if (!opts.json && !opts.list) spin.start(`Fetching providers for ${model}`);
-  const endpoints = await fetchEndpoints(model, apiKey);
-  const rows = rankRows(endpoints, opts.sort);
+  const [endpoints, effectivePricing] = await Promise.all([
+    fetchEndpoints(model, apiKey),
+    fetchEffectivePricing(model),
+  ]);
+  const rows = rankRows(endpoints, opts.sort, effectivePricing);
   if (!opts.json && !opts.list) {
     spin.stop(`${endpoints.length} endpoint${endpoints.length === 1 ? "" : "s"} found`);
   }

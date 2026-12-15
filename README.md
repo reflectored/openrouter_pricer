@@ -4,8 +4,9 @@
 
 > Which OpenRouter upstream provider should I use, and how do I launch `ori pi` pinned to it?
 
-It fetches the model's endpoint data, shows the top 5 providers by price (with
-throughput, latency, and uptime), lets you pick one, then launches:
+It fetches the model's endpoint data, shows the top 5 providers by landed cost
+$/M based on observed cache-hit and output/input token ratios (with throughput,
+latency, and uptime), lets you pick one, then launches:
 
 ```bash
 ori pi --model <model> -- -e <routing-extension.ts>
@@ -158,9 +159,12 @@ orp --model deepseek/deepseek-chat
 
 The wrapper:
 
-1. calls `GET /api/v1/models/<author>/<slug>/endpoints`
-2. shows the top 5 providers by total $/M (input + output), with tps, latency,
-   and uptime
+1. calls `GET /api/v1/models/<author>/<slug>/endpoints` and reads OpenRouter's
+   model page for its live per-endpoint effective input/output prices
+2. shows the top 5 providers by landed cost $/M
+   (`effective in + output ratio × effective out`), with tps, latency, and
+   uptime; falls back to locally calculated landed cost when the page data is
+   unavailable
 3. lets you choose a provider
 4. confirms, then launches `ori pi` pinned to that provider
 
@@ -226,9 +230,15 @@ orp -m deepseek/deepseek-chat -- --continue
 
 - `--api-key <key>` — key for the pricing API; overrides env and keyring
 - `--no-keyring` — do not read or prompt the OS keyring
-- `--provider <slug>` — preselect provider and skip the picker
+- `--provider <slug>` — preselect provider/endpoint and skip the picker; use the
+  full endpoint slug (e.g. `relace/fp4`) when a provider has multiple variants
 - `--sort <mode>` — ranking for the top 5 table: `price`, `tps`, or `value`
-  (default `price`)
+  (default `price`; `price` and `value` use OpenRouter's effective input/output
+  prices when available: `effectiveIn + r×effectiveOut`, with `r` defaulting
+  to 0.01454 output tokens per prompt token. If effective prices are missing,
+  fallback is `prompt×(1−h) + cacheRead×h + completion×r` with `h` defaulting
+  to 0.9487. Override with `ORP_CACHE_HIT_RATE` and `ORP_OUTPUT_RATIO`;
+  missing `input_cache_read` is billed at the full prompt rate.)
 - `--no-fallback` — set `allow_fallbacks: false`
 - `--reasoning-effort <level>` — forwarded to `ori pi`
 
@@ -339,7 +349,7 @@ comparison; sending a hash produces `401`.
 `src/routing-extension.ts` is loaded with Pi's `-e` flag. It registers a
 `before_provider_request` handler that reads:
 
-- `OPENROUTER_PROVIDER_ORDER` — comma-separated provider slugs
+- `OPENROUTER_PROVIDER_ORDER` — comma-separated full endpoint slugs
 - `OPENROUTER_ALLOW_FALLBACKS` — `0` or `1`
 
 It merges this into the request payload:
@@ -355,14 +365,18 @@ It merges this into the request payload:
 
 It only acts when the active Pi provider is `openrouter` or unspecified.
 
-Provider slugs are derived from the endpoint's `tag`, for example:
+Provider slugs are the endpoint's full `tag`, for example:
 
-- `deepinfra/fp4/flex` becomes `deepinfra`
-- `streamlake` becomes `streamlake`
-- `anthropic` becomes `anthropic`
+- `deepinfra/fp4/flex` stays `deepinfra/fp4/flex`
+- `relace/fp4` stays `relace/fp4`
+- `streamlake` stays `streamlake`
 
-If several endpoints belong to the same provider, `orp` keeps the best one for
-that provider for the ranking table.
+Using the full endpoint slug prevents OpenRouter from balancing a base-provider
+pin across pricier variants of the same provider (for example, `relace`
+matches both `relace/fp4` and `relace/prime`; pinning `relace/fp4` targets only
+that endpoint).
+
+Distinct endpoint variants are listed as separate rows in the ranking table.
 
 ---
 
