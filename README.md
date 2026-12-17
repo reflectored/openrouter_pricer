@@ -4,7 +4,7 @@
 
 > Which OpenRouter upstream provider should I use, and how do I launch `ori pi` pinned to it?
 
-It fetches the model's endpoint data, shows the top 5 providers by landed cost
+It fetches the model's endpoint data, offers the top 10 providers by landed cost
 $/M based on observed cache-hit and output/input token ratios (with throughput,
 latency, and uptime), lets you pick one, then launches:
 
@@ -161,11 +161,11 @@ The wrapper:
 
 1. calls `GET /api/v1/models/<author>/<slug>/endpoints` and reads OpenRouter's
    model page for its live per-endpoint effective input/output prices
-2. shows the top 5 providers by landed cost $/M
+2. ranks providers by landed cost $/M
    (`effective in + output ratio × effective out`), with tps, latency, and
    uptime; falls back to locally calculated landed cost when the page data is
    unavailable
-3. lets you choose a provider
+3. lets you choose from the top 10 in the interactive picker
 4. confirms, then launches `ori pi` pinned to that provider
 
 Set `MODEL` instead of passing `--model`:
@@ -232,7 +232,7 @@ orp -m deepseek/deepseek-chat -- --continue
 - `--no-keyring` — do not read or prompt the OS keyring
 - `--provider <slug>` — preselect provider/endpoint and skip the picker; use the
   full endpoint slug (e.g. `relace/fp4`) when a provider has multiple variants
-- `--sort <mode>` — ranking for the top 5 table: `price`, `tps`, or `value`
+- `--sort <mode>` — ranking for the top 10 providers: `price`, `tps`, or `value`
   (default `price`; `price` and `value` use OpenRouter's effective input/output
   prices when available: `effectiveIn + r×effectiveOut`, with `r` defaulting
   to 0.01454 output tokens per prompt token. If effective prices are missing,
@@ -252,7 +252,7 @@ orp -m deepseek/deepseek-chat -- --continue
 
 **Output and launch**
 
-- `--list` — print the table and exit
+- `--list` — print the top 10 table and exit
 - `--json` — print JSON and exit
 - `--no-launch` — pick a provider without launching `ori pi`
 - `--yes, -y` — skip the launch confirmation
@@ -385,7 +385,7 @@ pin across pricier variants of the same provider (for example, `relace`
 matches both `relace/fp4` and `relace/prime`; pinning `relace/fp4` targets only
 that endpoint).
 
-Distinct endpoint variants are listed as separate rows in the ranking table.
+Distinct endpoint variants are listed as separate rows in the ranking.
 
 ---
 

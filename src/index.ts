@@ -115,7 +115,7 @@ Provider selection:
   --no-keyring               Do not read/prompt the OS keyring
   --no-ori-login             Do not run 'ori login --with-key' before launching
   --provider <slug>          Preselect provider, e.g. deepinfra (skips the picker)
-  --sort price|tps|value     Ranking for the top 5 table (default: price;
+  --sort price|tps|value     Ranking for the top 10 providers (default: price;
                              price uses OpenRouter effective in/out rates when
                              available, else landed cost from observed hit and
                              output ratios; override ratio with
@@ -129,7 +129,7 @@ Keyring:
   orp key clear              Delete the stored key
 
 Output / launch:
-  --list                     Print the top 5 table and exit
+  --list                     Print the top 10 table and exit
   --json                     Print JSON and exit
   --no-launch                Pick a provider but do not launch ori pi
   --yes, -y                  Skip the launch confirmation
@@ -429,7 +429,7 @@ function rankRows(
 }
 
 function printTable(model: string, rows: ProviderRow[], mode: SortMode): void {
-  const top = rows.slice(0, 5);
+  const top = rows.slice(0, 10);
   const header = [
     "Provider".padEnd(22),
     "Total $/M".padStart(11),
@@ -439,7 +439,7 @@ function printTable(model: string, rows: ProviderRow[], mode: SortMode): void {
   ].join("  ");
 
   console.log(`\nModel: ${model}`);
-  console.log(`Ranking: ${mode} (top 5 providers)\n`);
+  console.log(`Ranking: ${mode} (top 10 providers)\n`);
   console.log(header);
   console.log("-".repeat(header.length));
   for (const row of top) {
@@ -679,7 +679,7 @@ async function pickProvider(
   model: string,
   rows: ProviderRow[]
 ): Promise<ProviderRow> {
-  const top = rows.slice(0, 5);
+  const top = rows.slice(0, 10);
   const value = await select({
     message: `Provider for ${model}`,
     options: top.map((row) => ({
@@ -963,7 +963,10 @@ async function main(): Promise<void> {
     return;
   }
 
-  printTable(model, rows, opts.sort);
+  if (opts.list) {
+    printTable(model, rows, opts.sort);
+    return;
+  }
 
   let chosen: ProviderRow | undefined;
   if (opts.provider) {
@@ -977,7 +980,7 @@ async function main(): Promise<void> {
       );
     }
     log.info(`Selected provider: ${chosen.slug}`);
-  } else if (opts.list || !interactive) {
+  } else if (!interactive) {
     log.info("No interactive terminal; re-run with --provider <slug> to launch.");
     return;
   } else {
